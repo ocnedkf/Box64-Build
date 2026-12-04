@@ -1,0 +1,81 @@
+name: Build Box64 on upstream changes
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Get latest upstream commit
+        id: upstream
+        shell: bash
+        run: |
+          sha="$(git ls-remote https://github.com/ptitSeb/box64.git HEAD | cut -f1)"
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Could not determine the latest Box64 commit." >&2
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare commit marker
+        run: |
+          mkdir -p .cache
+          printf '%s\n' '${{ steps.upstream.outputs.sha }}' > .cache/box64-upstream.sha
+
+      - name: Check whether this commit was built
+        id: marker
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/box64-upstream.sha
+          key: box64-upstream-${{ steps.upstream.outputs.sha }}
+
+      - name: Decide whether to build
+        id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CACHE_HIT: ${{ steps.marker.outputs.cache-hit }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$CACHE_HIT" != "true" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install build dependencies
+        if: steps.check.outputs.build == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y cmake build-essential python3 gcc git
+
+      - name: Build Box64
+        if: steps.check.outputs.build == 'true'
+        env:
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+        run: |
+          git clone --no-checkout https://github.com/ptitSeb/box64.git box64
+          git -C box64 fetch --depth 1 origin "$UPSTREAM_SHA"
+          git -C box64 checkout --detach "$UPSTREAM_SHA"
+          mkdir box64/build
+          cmake -S box64 -B box64/build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DARM64=1 -DBAD_SIGNAL=ON
+          make -C box64/build -j"$(nproc)"
+
+      - name: Upload Box64 binary
+        if: steps.check.outputs.build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: box64-${{ steps.upstream.outputs.sha }}
+          path: box64/build/box64
+          if-no-files-found: error
+
+      - name: Cache successful build marker
+        if: success() && steps.check.outputs.build == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/box64-upstream.sha
+          key: box64-upstream-${{ steps.upstream.outputs.sha }}
